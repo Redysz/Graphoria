@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import type { DiffToolSettings } from "../../appSettingsStore";
 import { useAppSettings } from "../../appSettingsStore";
-import { gitCommit, gitCommitPatch, gitGetRemoteUrl, gitPush, gitStatus } from "../../api/git";
+import {
+  gitCommit,
+  gitCommitPatch,
+  gitGetRemoteUrl,
+  gitPush,
+  gitStatus,
+  parsePathProblemsError,
+  type ProblemPathsAction,
+} from "../../api/git";
 import {
   gitHeadVsWorkingTextDiff,
   gitLaunchExternalDiffWorking,
@@ -26,6 +34,7 @@ export function useCommitController(opts: {
   const { activeRepoPath, headName, diffTool, loadRepo, setStatusSummaryByRepo } = opts;
 
   const graphoriaIgnore = useAppSettings((s) => s.graphoriaIgnore);
+  const forceCommitProblemFiles = useAppSettings((s) => s.git.forceCommitProblemFiles);
 
   const ignoreRules = useMemo(() => {
     const repoText = graphoriaIgnore.repoTextByPath?.[activeRepoPath] ?? "";
@@ -52,6 +61,7 @@ export function useCommitController(opts: {
   const [commitAlsoPush, setCommitAlsoPush] = useState(false);
   const [commitBusy, setCommitBusy] = useState(false);
   const [commitError, setCommitError] = useState("");
+  const [commitPathProblems, setCommitPathProblems] = useState<string[]>([]);
 
   const [commitPreviewPath, setCommitPreviewPath] = useState("");
   const [commitPreviewStatus, setCommitPreviewStatus] = useState("");
@@ -72,6 +82,7 @@ export function useCommitController(opts: {
   async function refreshCommitStatusEntries() {
     if (!activeRepoPath) return;
     setCommitError("");
+    setCommitPathProblems([]);
     try {
       const entriesRaw = await gitStatus(activeRepoPath);
       const entries = filterGraphoriaIgnoredEntries(entriesRaw, ignoreRules);
@@ -94,6 +105,7 @@ export function useCommitController(opts: {
   async function openCommitDialog() {
     if (!activeRepoPath) return;
     setCommitError("");
+    setCommitPathProblems([]);
     setCommitMessage("");
     setCommitAlsoPush(false);
     setCommitModalOpen(true);
@@ -244,8 +256,18 @@ export function useCommitController(opts: {
     setCommitAdvancedMode(next);
   }
 
-  async function runCommit() {
+  function reportCommitError(e: unknown) {
+    const msg = errorToString(e);
+    const problems = parsePathProblemsError(msg);
+    if (problems && problems.length > 0) setCommitPathProblems(problems);
+    else setCommitError(msg);
+  }
+
+  async function runCommit(runOpts?: { problemPathsAction?: ProblemPathsAction }) {
     if (!activeRepoPath) return;
+    setCommitPathProblems([]);
+    const problemPathsAction: ProblemPathsAction | undefined =
+      runOpts?.problemPathsAction ?? (forceCommitProblemFiles ? "force" : undefined);
 
     if (!commitAdvancedMode) {
       const paths = statusEntries.filter((e) => selectedPaths[e.path]).flatMap((e) => e.old_path ? [e.path, e.old_path] : [e.path]);
@@ -257,7 +279,12 @@ export function useCommitController(opts: {
       setCommitBusy(true);
       setCommitError("");
       try {
-        await gitCommit({ repoPath: activeRepoPath, message: commitMessage, paths });
+        await gitCommit({
+          repoPath: activeRepoPath,
+          message: commitMessage,
+          paths,
+          problemPathsAction,
+        });
 
         if (commitAlsoPush) {
           const currentRemote = await gitGetRemoteUrl(activeRepoPath, "origin");
@@ -278,7 +305,7 @@ export function useCommitController(opts: {
         setCommitModalOpen(false);
         await loadRepo(activeRepoPath);
       } catch (e) {
-        setCommitError(errorToString(e));
+        reportCommitError(e);
       } finally {
         setCommitBusy(false);
       }
@@ -305,6 +332,7 @@ export function useCommitController(opts: {
     setCommitError("");
     try {
       const patches: Array<{ path: string; patch: string }> = [];
+      const diffProblems: string[] = [];
 
       for (const item of picked) {
         const st = statusEntries.find((e) => e.path === item.path)?.status?.trim() ?? "";
@@ -317,19 +345,31 @@ export function useCommitController(opts: {
           throw new Error("Partial commit is not supported for this file type.");
         }
 
-        const diffText = await gitWorkingFileDiffUnified({ repoPath: activeRepoPath, path: item.path, unified: 20 });
+        let diffText: string;
+        try {
+          diffText = await gitWorkingFileDiffUnified({ repoPath: activeRepoPath, path: item.path, unified: 20 });
+        } catch {
+          diffProblems.push(item.path);
+          continue;
+        }
         const patch = buildPatchFromSelectedHunks(diffText, new Set(item.indices));
         if (patch.trim()) {
           patches.push({ path: item.path, patch });
         }
       }
 
-      if (patches.length === 0) {
+      if (diffProblems.length > 0 && !problemPathsAction) {
+        setCommitPathProblems(diffProblems);
+        return;
+      }
+
+      const wholeFilePaths = problemPathsAction === "force" ? diffProblems : [];
+      if (patches.length === 0 && wholeFilePaths.length === 0) {
         setCommitError("No hunks selected.");
         return;
       }
 
-      await gitCommitPatch({ repoPath: activeRepoPath, message: commitMessage, patches });
+      await gitCommitPatch({ repoPath: activeRepoPath, message: commitMessage, patches, wholeFilePaths, problemPathsAction });
 
       if (commitAlsoPush) {
         const currentRemote = await gitGetRemoteUrl(activeRepoPath, "origin");
@@ -350,7 +390,7 @@ export function useCommitController(opts: {
       setCommitModalOpen(false);
       await loadRepo(activeRepoPath);
     } catch (e) {
-      setCommitError(errorToString(e));
+      reportCommitError(e);
     } finally {
       setCommitBusy(false);
     }
@@ -371,6 +411,8 @@ export function useCommitController(opts: {
     setCommitBusy,
     commitError,
     setCommitError,
+    commitPathProblems,
+    setCommitPathProblems,
 
     commitPreviewPath,
     setCommitPreviewPath,

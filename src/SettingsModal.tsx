@@ -690,6 +690,19 @@ export default function SettingsModal(props: { open: boolean; activeRepoPath: st
                   )}
 
                   {field(
+                    "Files git cannot stage",
+                    <label style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, opacity: 0.9 }}>
+                      <input
+                        type="checkbox"
+                        checked={git.forceCommitProblemFiles}
+                        onChange={(e) => setGit({ forceCommitProblemFiles: e.target.checked })}
+                      />
+                      Always force-commit them without asking
+                    </label>,
+                    "When git cannot stage a file (e.g. path too long), Graphoria writes it to the index directly instead of showing the problem list.",
+                  )}
+
+                  {field(
                     "Fetch after opening a repository",
                     <label style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, opacity: 0.9 }}>
                       <input

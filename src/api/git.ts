@@ -461,13 +461,34 @@ export function gitUnstagePaths(params: { repoPath: string; paths: string[] }) {
   return invoke<string>("git_unstage_paths", params);
 }
 
-export function gitCommit(params: { repoPath: string; message: string; paths: string[] }) {
+export type ProblemPathsAction = "skip" | "force";
+
+export function gitCommit(params: { repoPath: string; message: string; paths: string[]; problemPathsAction?: ProblemPathsAction }) {
   return invoke<string>("git_commit", params);
 }
 
- export function gitCommitPatch(params: { repoPath: string; message: string; patches: Array<{ path: string; patch: string }> }) {
-   return invoke<string>("git_commit_patch", params);
- }
+const PATH_PROBLEMS_PREFIX = "graphoria:path-problems:";
+
+export function parsePathProblemsError(message: string): string[] | null {
+  const idx = message.indexOf(PATH_PROBLEMS_PREFIX);
+  if (idx < 0) return null;
+  try {
+    const parsed = JSON.parse(message.slice(idx + PATH_PROBLEMS_PREFIX.length)) as { paths?: unknown };
+    return Array.isArray(parsed.paths) ? parsed.paths.filter((p): p is string => typeof p === "string") : null;
+  } catch {
+    return null;
+  }
+}
+
+export function gitCommitPatch(params: {
+  repoPath: string;
+  message: string;
+  patches: Array<{ path: string; patch: string }>;
+  wholeFilePaths?: string[];
+  problemPathsAction?: ProblemPathsAction;
+}) {
+  return invoke<string>("git_commit_patch", params);
+}
 
 export function gitPush(params: { repoPath: string; remoteName: string; branch?: string; force: boolean; withLease?: boolean }) {
   return invoke<string>("git_push", params);

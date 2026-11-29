@@ -4,6 +4,7 @@ import { parseUnifiedDiff, renderTextForPre, renderUnifiedDiffForPre } from "../
 import { fileExtLower, imageMimeFromExt } from "../../utils/filePreview";
 import { statusBadge, statusDisplayPath } from "../../utils/text";
 import { useAppSettings } from "../../appSettingsStore";
+import type { ProblemPathsAction } from "../../api/git";
 
 type FilesViewMode = "flat" | "tree";
 
@@ -32,6 +33,10 @@ type Props = {
 
   busy: boolean;
   error: string;
+
+  pathProblems: string[];
+  onDismissPathProblems: () => void;
+  onCommitProblemPaths: (action: ProblemPathsAction) => void;
 
   message: string;
   setMessage: (v: string) => void;
@@ -80,6 +85,9 @@ export function CommitModal({
   defaultFilesView,
   busy,
   error,
+  pathProblems,
+  onDismissPathProblems,
+  onCommitProblemPaths,
   message,
   setMessage,
   advancedMode,
@@ -113,6 +121,8 @@ export function CommitModal({
   const layout = useAppSettings((s) => s.layout);
   const setLayout = useAppSettings((s) => s.setLayout);
   const diffShowLineNumbers = useAppSettings((s) => s.git.diffShowLineNumbers);
+  const forceCommitProblemFiles = useAppSettings((s) => s.git.forceCommitProblemFiles);
+  const setGit = useAppSettings((s) => s.setGit);
   const layoutRef = useRef<HTMLDivElement | null>(null);
 
   const selectedFilesCount = statusEntries.filter((e) => selectedPaths[e.path]).length;
@@ -296,6 +306,69 @@ export function CommitModal({
         </div>
         <div className="modalBody">
           {error ? <div className="error">{error}</div> : null}
+
+          {pathProblems.length > 0 ? (
+            <div
+              style={{
+                display: "grid",
+                gap: 8,
+                marginBottom: 10,
+                padding: 10,
+                border: "1px solid var(--danger)",
+                borderRadius: 10,
+              }}
+            >
+              <div className="error">
+                {pathProblems.length} {pathProblems.length === 1 ? "file" : "files"} could not be staged by git (path too long
+                or unreadable). Nothing was committed.
+              </div>
+              <div style={{ opacity: 0.8 }}>
+                "Commit anyway" writes these files to the index directly. In Advanced mode the whole file is committed, not just
+                the selected hunks.
+              </div>
+              <div className="statusList" style={{ maxHeight: 160, overflow: "auto", marginTop: 0 }}>
+                {pathProblems.map((p) => {
+                  const sep = activeRepoPath.includes("\\") ? "\\" : "/";
+                  const abs = joinPath(activeRepoPath, p.replace(/[\\/]/g, sep));
+                  return (
+                    <div key={p} className="statusRow statusRowSingleCol" style={{ gridTemplateColumns: "1fr auto", cursor: "default" }}>
+                      <span className="statusPath" style={{ whiteSpace: "normal", wordBreak: "break-all" }} title={p}>
+                        {p}
+                      </span>
+                      <span style={{ display: "flex", gap: 6 }}>
+                        <button type="button" disabled={busy} onClick={() => onCopyText(abs)}>
+                          Copy path
+                        </button>
+                        <button type="button" disabled={busy} onClick={() => onRevealInExplorer(abs)}>
+                          Show in Explorer
+                        </button>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, opacity: 0.85 }}>
+                <input
+                  type="checkbox"
+                  checked={forceCommitProblemFiles}
+                  onChange={(e) => setGit({ forceCommitProblemFiles: e.target.checked })}
+                  disabled={busy}
+                />
+                Always commit such files without asking (can be changed in Settings)
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" onClick={onDismissPathProblems} disabled={busy}>
+                  Dismiss
+                </button>
+                <button type="button" onClick={() => onCommitProblemPaths("skip")} disabled={busy}>
+                  Commit without these files
+                </button>
+                <button type="button" onClick={() => onCommitProblemPaths("force")} disabled={busy}>
+                  Commit anyway
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           <div ref={layoutRef} style={gridStyle}>
             <div style={{ display: "grid", gap: 10, minHeight: 0, minWidth: 0 }}>

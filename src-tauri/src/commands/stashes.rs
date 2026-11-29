@@ -155,17 +155,13 @@ pub(crate) async fn git_stash_push_paths(
         }
         args.push("-m");
         args.push(message.as_str());
-        args.push("--");
-        for p in &paths {
-            if !p.trim().is_empty() {
-                args.push(p);
-            }
-        }
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
 
-        let out = crate::git_command_in_repo(&repo_path)
-            .args(&args)
-            .output()
-            .map_err(|e| format!("Failed to spawn git stash push: {e}"))?;
+        let out = crate::run_git_pathspec(&repo_path, &args, &paths, &[])?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);

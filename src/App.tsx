@@ -804,6 +804,8 @@ function App() {
     commitBusy,
     commitError,
     setCommitError,
+    commitPathProblems,
+    setCommitPathProblems,
     commitPreviewPath,
     setCommitPreviewPath,
     setCommitPreviewStatus,
@@ -5966,6 +5968,9 @@ function App() {
           defaultFilesView={workingFilesView}
           busy={commitBusy}
           error={commitError}
+          pathProblems={commitPathProblems}
+          onDismissPathProblems={() => setCommitPathProblems([])}
+          onCommitProblemPaths={(action) => void runCommit({ problemPathsAction: action })}
           message={commitMessage}
           setMessage={setCommitMessage}
           advancedMode={commitAdvancedMode}
