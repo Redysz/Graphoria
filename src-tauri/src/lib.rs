@@ -453,6 +453,7 @@ fn git_command_in_repo(repo_path: &str) -> Command {
         cmd.arg("-c").arg(format!("safe.directory={safe}"));
     }
     cmd.arg("-c").arg("core.quotepath=false");
+    cmd.arg("-c").arg("core.longpaths=true");
 
     // Use Graphoria's own credential stores even when the user chose not to pollute git's config.
     for helper_arg in graphoria_credential_helper_args(repo_path) {
@@ -547,6 +548,18 @@ fn reveal_in_file_explorer(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
+        // Explorer cannot select paths beyond MAX_PATH (or ones that no longer exist); fall back to
+        // the closest ancestor folder it can open.
+        let p = if p.exists() && p.as_os_str().len() < 250 {
+            p
+        } else {
+            p.ancestors()
+                .skip(1)
+                .find(|a| a.as_os_str().len() < 250 && a.is_dir())
+                .map(|a| a.to_path_buf())
+                .unwrap_or(p)
+        };
+
         if p.is_dir() {
             Command::new("explorer")
                 .arg(p.as_os_str())
@@ -820,31 +833,340 @@ pub(crate) fn filter_addable_paths(repo_path: &str, paths: &[String]) -> Vec<Str
         return Vec::new();
     }
 
-    let mut tracked: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut args: Vec<&str> = vec!["ls-files", "-z", "--"];
-    for p in paths {
-        args.push(p.as_str());
+    let base = std::path::Path::new(repo_path);
+    let missing: Vec<&String> = paths.iter().filter(|p| !base.join(p.as_str()).exists()).collect();
+    if missing.is_empty() {
+        return paths.to_vec();
     }
-    if let Ok(out) = git_command_in_repo(repo_path).args(&args).output() {
+
+    let mut tracked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for chunk in chunk_by_arg_len(&missing) {
+        let mut args: Vec<&str> = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
+        for p in chunk {
+            args.push(p.as_str());
+        }
+        if let Ok(out) = git_command_in_repo(repo_path).args(&args).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for entry in text.split('\0') {
+                    if !entry.is_empty() {
+                        tracked.insert(entry.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    paths
+        .iter()
+        .filter(|p| tracked.contains(p.as_str()) || base.join(p.as_str()).exists())
+        .cloned()
+        .collect()
+}
+
+/// Split `items` into batches whose joined length stays well below the Windows command-line limit
+/// (32k chars, os error 206), for git calls that can only take paths as arguments.
+pub(crate) fn chunk_by_arg_len<T: AsRef<str>>(items: &[T]) -> Vec<&[T]> {
+    const MAX_ARGS_CHARS: usize = 16_000;
+    let mut chunks: Vec<&[T]> = Vec::new();
+    let mut start = 0;
+    while start < items.len() {
+        let mut end = start;
+        let mut len = 0;
+        while end < items.len() && (end == start || len + items[end].as_ref().len() + 1 <= MAX_ARGS_CHARS) {
+            len += items[end].as_ref().len() + 1;
+            end += 1;
+        }
+        chunks.push(&items[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+/// Run `git <args> --pathspec-from-file=- --pathspec-file-nul`, sending the pathspecs through
+/// stdin so the number of files is not limited by the OS command-line length. Every path is
+/// treated literally; `exclude` paths are added as `:(exclude)` pathspecs.
+pub(crate) fn run_git_pathspec(
+    repo_path: &str,
+    args: &[&str],
+    paths: &[String],
+    exclude: &[String],
+) -> Result<std::process::Output, String> {
+    let mut input = String::new();
+    for p in paths {
+        input.push_str(":(literal)");
+        input.push_str(p);
+        input.push('\0');
+    }
+    for p in exclude {
+        input.push_str(":(exclude,literal)");
+        input.push_str(p);
+        input.push('\0');
+    }
+
+    let mut child = git_command_in_repo(repo_path)
+        .args(args)
+        .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn git {}: {e}", args.first().copied().unwrap_or("")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // A write error means git exited early; its exit status and stderr explain why.
+        let _ = stdin.write_all(input.as_bytes());
+    }
+
+    child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to wait for git {}: {e}", args.first().copied().unwrap_or("")))
+}
+
+pub(crate) const PATH_PROBLEMS_PREFIX: &str = "graphoria:path-problems:";
+
+/// What to do with files git cannot stage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProblemPathsAction {
+    Ask,
+    Skip,
+    Force,
+}
+
+impl ProblemPathsAction {
+    pub(crate) fn parse(v: Option<&str>) -> Self {
+        match v {
+            Some("skip") => Self::Skip,
+            Some("force") => Self::Force,
+            _ => Self::Ask,
+        }
+    }
+}
+
+pub(crate) fn path_problems_error(paths: &[String]) -> String {
+    format!("{PATH_PROBLEMS_PREFIX}{}", serde_json::json!({ "paths": paths }))
+}
+
+/// Write the working-tree content of `paths` straight into the index (`GIT_INDEX_FILE` when given)
+/// via `hash-object` + `update-index`, bypassing the file handling of `git add` that fails for
+/// e.g. too long paths. Files missing from the working tree are removed from the index.
+pub(crate) fn git_force_add_paths(repo_path: &str, paths: &[String], index_file: Option<&std::path::Path>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+
+    let with_index = |mut cmd: Command| -> Command {
+        if let Some(f) = index_file {
+            cmd.env("GIT_INDEX_FILE", f.as_os_str());
+        }
+        cmd
+    };
+
+    let mut existing_modes: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for chunk in chunk_by_arg_len(paths) {
+        let mut args: Vec<&str> = vec!["--literal-pathspecs", "ls-files", "-s", "-z", "--"];
+        for p in chunk {
+            args.push(p.as_str());
+        }
+        let out = with_index(git_command_in_repo(repo_path))
+            .args(&args)
+            .output()
+            .map_err(|e| format!("Failed to spawn git ls-files: {e}"))?;
         if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for entry in text.split('\0') {
-                if !entry.is_empty() {
-                    tracked.insert(entry.to_string());
+            for rec in String::from_utf8_lossy(&out.stdout).split('\0') {
+                if let Some((meta, path)) = rec.split_once('\t') {
+                    if let Some(mode) = meta.split_whitespace().next() {
+                        existing_modes.insert(path.to_string(), mode.to_string());
+                    }
                 }
             }
         }
     }
 
     let base = std::path::Path::new(repo_path);
-    paths
-        .iter()
-        .filter(|p| {
-            let s = p.as_str();
-            tracked.contains(s) || base.join(s).exists()
-        })
-        .cloned()
-        .collect()
+    let mut removals = String::new();
+    let mut entries = String::new();
+
+    for p in paths {
+        let abs = base.join(p.as_str());
+        let meta = match fs::symlink_metadata(&abs) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                removals.push_str(p);
+                removals.push('\0');
+                continue;
+            }
+            Err(e) => return Err(format!("Cannot access '{p}': {e}")),
+        };
+        if meta.is_dir() {
+            continue;
+        }
+
+        let is_symlink = meta.file_type().is_symlink();
+        let content: Vec<u8> = if is_symlink {
+            fs::read_link(&abs)
+                .map_err(|e| format!("Cannot read link '{p}': {e}"))?
+                .to_string_lossy()
+                .replace('\\', "/")
+                .into_bytes()
+        } else {
+            fs::read(&abs).map_err(|e| format!("Cannot read '{p}': {e}"))?
+        };
+
+        let path_arg = format!("--path={p}");
+        let mut hash_args: Vec<&str> = vec!["hash-object", "-w", "--stdin"];
+        if is_symlink {
+            hash_args.push("--no-filters");
+        } else {
+            hash_args.push(path_arg.as_str());
+        }
+        let mut child = git_command_in_repo(repo_path)
+            .args(&hash_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn git hash-object: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&content);
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed to wait for git hash-object: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("git hash-object failed for '{p}': {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+        #[cfg(unix)]
+        let default_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 { "100755" } else { "100644" }
+        };
+        #[cfg(not(unix))]
+        let default_mode = "100644";
+
+        let mode = if is_symlink {
+            "120000"
+        } else {
+            existing_modes.get(p).map(|m| m.as_str()).unwrap_or(default_mode)
+        };
+        entries.push_str(&format!("{mode} {sha}\t{p}\0"));
+    }
+
+    let feed = |args: &[&str], data: &str| -> Result<(), String> {
+        let mut child = with_index(git_command_in_repo(repo_path))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn git update-index: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed to wait for git update-index: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("git update-index failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(())
+    };
+
+    if !entries.is_empty() {
+        feed(&["update-index", "--add", "-z", "--index-info"], &entries)?;
+    }
+    if !removals.is_empty() {
+        feed(&["update-index", "--force-remove", "-z", "--stdin"], &removals)?;
+    }
+    Ok(())
+}
+
+/// Stage `paths` and apply the chosen policy to files git cannot stage.
+/// Returns the problem files that were left out (`Skip`), or an error (`Ask`).
+pub(crate) fn git_add_with_policy(repo_path: &str, paths: &[String], action: ProblemPathsAction) -> Result<Vec<String>, String> {
+    let skipped = git_add_tolerant(repo_path, paths)?;
+    if skipped.is_empty() {
+        return Ok(skipped);
+    }
+    match action {
+        ProblemPathsAction::Ask => Err(path_problems_error(&skipped)),
+        ProblemPathsAction::Skip => Ok(skipped),
+        ProblemPathsAction::Force => {
+            git_force_add_paths(repo_path, &skipped, None)?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+struct GitAddFailure {
+    problems: Vec<String>,
+    message: String,
+}
+
+/// Extract the file paths git complains about when `git add` cannot index them
+/// (e.g. `Filename too long`, permission errors, files that vanished).
+fn parse_git_add_problem_paths(stderr: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        let l = line.trim();
+        let path = if let Some(r) = l.strip_prefix("error: open(\"") {
+            r.split_once("\"):").map(|(p, _)| p)
+        } else if let Some(r) = l.strip_prefix("error: unable to index file '") {
+            r.rsplit_once('\'').map(|(p, _)| p)
+        } else if let Some(r) = l.strip_prefix("fatal: unable to stat '") {
+            r.split_once("':").map(|(p, _)| p)
+        } else if let Some(r) = l.strip_prefix("error: short read while indexing ") {
+            Some(r.trim_end_matches('.'))
+        } else {
+            None
+        };
+        if let Some(p) = path {
+            let p = p.replace('\\', "/");
+            if !p.is_empty() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Run `git add -A` for the given paths. Pathspecs are sent through stdin (NUL separated) so the
+/// number of files is not limited by the OS command-line length.
+fn git_add_literal(repo_path: &str, paths: &[String], exclude: &[String]) -> Result<(), GitAddFailure> {
+    let out = run_git_pathspec(repo_path, &["add", "-A"], paths, exclude)
+        .map_err(|message| GitAddFailure { problems: Vec::new(), message })?;
+
+    if out.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    Err(GitAddFailure {
+        problems: parse_git_add_problem_paths(&stderr),
+        message: format!("git add failed: {stderr}"),
+    })
+}
+
+/// Stage `paths`, tolerating files git cannot index (path too long, unreadable, ...). Such files
+/// are excluded and retried, and returned so the caller can report or ignore them.
+pub(crate) fn git_add_tolerant(repo_path: &str, paths: &[String]) -> Result<Vec<String>, String> {
+    const MAX_ROUNDS: usize = 50;
+    let mut excluded: Vec<String> = Vec::new();
+    for _ in 0..MAX_ROUNDS {
+        match git_add_literal(repo_path, paths, &excluded) {
+            Ok(()) => return Ok(excluded),
+            Err(e) => {
+                let fresh: Vec<String> = e.problems.into_iter().filter(|p| !excluded.contains(p)).collect();
+                if fresh.is_empty() {
+                    return Err(e.message);
+                }
+                excluded.extend(fresh);
+            }
+        }
+    }
+    Err(String::from("git add failed: too many files could not be staged."))
 }
 
 pub(crate) fn run_git_with_stdin(repo_path: &str, args: &[&str], stdin_data: &str) -> Result<String, String> {
@@ -1737,12 +2059,18 @@ fn list_commits_impl_v2(
 }
 
 #[tauri::command]
-async fn git_commit(repo_path: String, message: String, paths: Vec<String>) -> Result<String, String> {
+async fn git_commit(
+    repo_path: String,
+    message: String,
+    paths: Vec<String>,
+    problem_paths_action: Option<String>,
+) -> Result<String, String> {
     let repo = repo_path.clone();
-    repo_write(repo, move || git_commit_impl(repo_path, message, paths)).await
+    let action = ProblemPathsAction::parse(problem_paths_action.as_deref());
+    repo_write(repo, move || git_commit_impl(repo_path, message, paths, action)).await
 }
 
-fn git_commit_impl(repo_path: String, message: String, paths: Vec<String>) -> Result<String, String> {
+fn git_commit_impl(repo_path: String, message: String, paths: Vec<String>, action: ProblemPathsAction) -> Result<String, String> {
     ensure_is_git_worktree(&repo_path)?;
 
     if message.trim().is_empty() {
@@ -1764,23 +2092,7 @@ fn git_commit_impl(repo_path: String, message: String, paths: Vec<String>) -> Re
     let addable = filter_addable_paths(&repo_path, &cleaned);
 
     if !addable.is_empty() {
-        let mut add_args: Vec<&str> = Vec::new();
-        add_args.push("add");
-        add_args.push("-A");
-        add_args.push("--");
-        for p in &addable {
-            add_args.push(p);
-        }
-
-        let add_out = git_command_in_repo(&repo_path)
-            .args(&add_args)
-            .output()
-            .map_err(|e| format!("Failed to spawn git add: {e}"))?;
-
-        if !add_out.status.success() {
-            let stderr = String::from_utf8_lossy(&add_out.stderr);
-            return Err(format!("git add failed: {stderr}"));
-        }
+        git_add_with_policy(&repo_path, &addable, action)?;
     }
 
     let commit_out = git_command_in_repo(&repo_path)
@@ -1805,12 +2117,33 @@ struct GitPatchEntry {
 }
 
 #[tauri::command]
-async fn git_commit_patch(repo_path: String, message: String, patches: Vec<GitPatchEntry>) -> Result<String, String> {
+async fn git_commit_patch(
+    repo_path: String,
+    message: String,
+    patches: Vec<GitPatchEntry>,
+    whole_file_paths: Option<Vec<String>>,
+    problem_paths_action: Option<String>,
+) -> Result<String, String> {
     let repo = repo_path.clone();
-    repo_write(repo, move || git_commit_patch_impl(repo_path, message, patches)).await
+    let action = ProblemPathsAction::parse(problem_paths_action.as_deref());
+    let whole_file_paths = whole_file_paths.unwrap_or_default();
+    repo_write(repo, move || git_commit_patch_impl(repo_path, message, patches, whole_file_paths, action)).await
 }
 
-fn git_commit_patch_impl(repo_path: String, message: String, patches: Vec<GitPatchEntry>) -> Result<String, String> {
+/// Whether a git error is about the file itself (path too long, unreadable, invalid name) rather
+/// than about the patch content.
+fn is_path_problem_message(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("too long") || m.contains("permission denied") || m.contains("invalid argument") || m.contains("unable to")
+}
+
+fn git_commit_patch_impl(
+    repo_path: String,
+    message: String,
+    patches: Vec<GitPatchEntry>,
+    whole_file_paths: Vec<String>,
+    action: ProblemPathsAction,
+) -> Result<String, String> {
     ensure_is_git_worktree(&repo_path)?;
 
     let message = message.trim().to_string();
@@ -1818,8 +2151,17 @@ fn git_commit_patch_impl(repo_path: String, message: String, patches: Vec<GitPat
         return Err(String::from("Commit message is empty."));
     }
 
-    if patches.is_empty() {
+    if patches.is_empty() && whole_file_paths.is_empty() {
         return Err(String::from("No hunks selected to commit."));
+    }
+
+    let whole_file_paths: Vec<String> = whole_file_paths
+        .into_iter()
+        .map(|p| p.trim().replace('\\', "/"))
+        .filter(|p| !p.is_empty())
+        .collect();
+    for p in whole_file_paths.iter() {
+        ensure_rel_path_safe(p.as_str())?;
     }
 
     let mut normalized_patches: Vec<GitPatchEntry> = Vec::new();
@@ -1911,6 +2253,7 @@ fn git_commit_patch_impl(repo_path: String, message: String, patches: Vec<GitPat
         Ok(())
     };
 
+    let mut problems: Vec<String> = Vec::new();
     for p in normalized_patches.iter() {
         let patch = p.patch.as_str();
         if run_with_stdin(
@@ -1925,7 +2268,7 @@ fn git_commit_patch_impl(repo_path: String, message: String, patches: Vec<GitPat
         )
         .is_err()
         {
-            run_with_stdin(
+            if let Err(e) = run_with_stdin(
                 &[
                     "apply",
                     "--cached",
@@ -1938,7 +2281,36 @@ fn git_commit_patch_impl(repo_path: String, message: String, patches: Vec<GitPat
                     "--recount",
                 ],
                 patch,
-            )?;
+            ) {
+                if is_path_problem_message(&e) {
+                    problems.push(p.path.clone());
+                } else {
+                    cleanup();
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    for p in whole_file_paths.iter() {
+        if !problems.contains(p) {
+            problems.push(p.clone());
+        }
+    }
+
+    if !problems.is_empty() {
+        match action {
+            ProblemPathsAction::Ask => {
+                cleanup();
+                return Err(path_problems_error(&problems));
+            }
+            ProblemPathsAction::Skip => {}
+            ProblemPathsAction::Force => {
+                if let Err(e) = git_force_add_paths(&repo_path, &problems, Some(index_path.as_path())) {
+                    cleanup();
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -3320,6 +3692,7 @@ mod tests {
             repo_dir.to_string_lossy().to_string(),
             message.to_string(),
             vec![rel_path.to_string()],
+            ProblemPathsAction::Ask,
         )
         .unwrap()
     }
@@ -3708,6 +4081,7 @@ mod tests {
             repo_str,
             "rename htmlSanitizer".to_string(),
             vec![new_path.to_string(), old_path.to_string()],
+            ProblemPathsAction::Ask,
         )
         .unwrap();
         assert!(!head.trim().is_empty());
@@ -3715,5 +4089,116 @@ mod tests {
         let show = git(&repo, &["show", "--name-status", "--format=", "HEAD"]);
         assert!(show.contains(new_path));
         assert!(!repo.join(old_path).exists());
+    }
+
+    #[test]
+    fn test_git_commit_handles_thousands_of_long_paths() {
+        let td = TempDir::new().unwrap();
+        let repo = repo_path(&td, "repo");
+        init_repo(&repo);
+
+        // The joined path list is far beyond the ~32k Windows command-line limit.
+        let paths: Vec<String> = (0..1500)
+            .map(|i| format!(".godot/imported/some_long_resource_name_{i:05}.png-0123456789abcdef.ctex"))
+            .collect();
+        for p in &paths {
+            write_file(&repo, p, "x");
+        }
+
+        let head = git_commit_impl(repo.to_string_lossy().to_string(), "many files".to_string(), paths.clone(), ProblemPathsAction::Ask).unwrap();
+        assert!(!head.trim().is_empty());
+
+        let tracked = git(&repo, &["ls-files"]);
+        assert_eq!(tracked.lines().count(), paths.len());
+    }
+
+    #[test]
+    fn test_git_force_add_paths_stages_new_modified_and_deleted_files() {
+        let td = TempDir::new().unwrap();
+        let repo = repo_path(&td, "repo");
+        init_repo(&repo);
+
+        write_file(&repo, "keep.txt", "1\n");
+        write_file(&repo, "gone.txt", "1\n");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "seed"]);
+
+        write_file(&repo, "keep.txt", "2\n");
+        write_file(&repo, "dir/new file.txt", "new\n");
+        fs::remove_file(repo.join("gone.txt")).unwrap();
+
+        let paths = vec!["keep.txt".to_string(), "dir/new file.txt".to_string(), "gone.txt".to_string()];
+        git_force_add_paths(&repo.to_string_lossy(), &paths, None).unwrap();
+
+        let staged = git(&repo, &["diff", "--cached", "--name-status"]);
+        assert!(staged.contains("M\tkeep.txt"), "{staged}");
+        assert!(staged.contains("A\tdir/new file.txt"), "{staged}");
+        assert!(staged.contains("D\tgone.txt"), "{staged}");
+    }
+
+    #[test]
+    fn test_git_commit_patch_force_commits_whole_file_into_temp_index() {
+        let td = TempDir::new().unwrap();
+        let repo = repo_path(&td, "repo");
+        init_repo(&repo);
+
+        write_file(&repo, "a.txt", "1\n");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "seed"]);
+        write_file(&repo, "a.txt", "2\n");
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let head = git_commit_patch_impl(
+            repo_str,
+            "whole".to_string(),
+            Vec::new(),
+            vec!["a.txt".to_string()],
+            ProblemPathsAction::Force,
+        )
+        .unwrap();
+        assert!(!head.trim().is_empty());
+        assert!(git(&repo, &["show", "HEAD:a.txt"]).contains('2'));
+    }
+
+    #[test]
+    fn test_git_commit_patch_asks_when_whole_file_paths_without_action() {
+        let td = TempDir::new().unwrap();
+        let repo = repo_path(&td, "repo");
+        init_repo(&repo);
+        write_file(&repo, "a.txt", "1\n");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "seed"]);
+        write_file(&repo, "a.txt", "2\n");
+
+        let err = git_commit_patch_impl(
+            repo.to_string_lossy().to_string(),
+            "whole".to_string(),
+            Vec::new(),
+            vec!["a.txt".to_string()],
+            ProblemPathsAction::Ask,
+        )
+        .unwrap_err();
+        assert!(err.starts_with(PATH_PROBLEMS_PREFIX), "{err}");
+    }
+
+    #[test]
+    fn test_chunk_by_arg_len_splits_large_lists() {
+        let items: Vec<String> = (0..1000).map(|i| format!("some/long/path/number_{i:05}.txt")).collect();
+        let chunks = chunk_by_arg_len(&items);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), items.len());
+        assert!(chunks.iter().all(|c| c.iter().map(|s| s.len() + 1).sum::<usize>() <= 16_000));
+    }
+
+    #[test]
+    fn test_parse_git_add_problem_paths() {
+        let stderr = "error: open(\"a/b c/very long.txt\"): Filename too long\n\
+                      error: unable to index file 'dir\\x.bin'\n\
+                      fatal: unable to stat 'z/q.txt': Filename too long\n\
+                      fatal: adding files failed\n";
+        assert_eq!(
+            parse_git_add_problem_paths(stderr),
+            vec!["a/b c/very long.txt", "dir/x.bin", "z/q.txt"]
+        );
     }
 }

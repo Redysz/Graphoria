@@ -56,6 +56,7 @@ export type GitSettings = {
   workingFilesView: WorkingFilesViewMode;
   diffShowLineNumbers: boolean;
   diffTool: DiffToolSettings;
+  forceCommitProblemFiles: boolean;
 
   fetchAfterOpenRepo: boolean;
   refreshOnTabSwitch: boolean;
@@ -244,6 +245,7 @@ export const defaultGitSettings: GitSettings = {
     path: "",
     command: "",
   },
+  forceCommitProblemFiles: false,
 
   fetchAfterOpenRepo: true,
   refreshOnTabSwitch: true,
@@ -467,6 +469,9 @@ export const useAppSettings = create<AppSettingsState>()(
         }
         if (typeof s.git.diffShowLineNumbers !== "boolean") {
           s.git.diffShowLineNumbers = defaultGitSettings.diffShowLineNumbers;
+        }
+        if (typeof s.git.forceCommitProblemFiles !== "boolean") {
+          s.git.forceCommitProblemFiles = defaultGitSettings.forceCommitProblemFiles;
         }
         if (!s.graph || typeof s.graph !== "object") {
           s.graph = defaultGraphSettings;

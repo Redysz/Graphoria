@@ -144,9 +144,12 @@ fn detect_unstaged_renames(repo_path: &str, entries: &mut Vec<GitStatusEntry>) {
     let mut head_hash_by_del_idx: HashMap<usize, String> = HashMap::new();
     {
         let del_paths: Vec<&str> = del_indices.iter().map(|&i| entries[i].path.as_str()).collect();
-        let mut args: Vec<&str> = vec!["ls-tree", "HEAD", "--"];
-        args.extend(&del_paths);
-        if let Ok(out) = crate::git_command_in_repo(repo_path).args(&args).output() {
+        for chunk in crate::chunk_by_arg_len(&del_paths) {
+            let mut args: Vec<&str> = vec!["ls-tree", "HEAD", "--"];
+            args.extend(chunk);
+            let Ok(out) = crate::git_command_in_repo(repo_path).args(&args).output() else {
+                continue;
+            };
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
@@ -176,18 +179,15 @@ fn detect_unstaged_renames(repo_path: &str, entries: &mut Vec<GitStatusEntry>) {
     // Get working-tree blob hashes for added/untracked files via `git hash-object -- <paths>`
     let mut work_hash_by_add_idx: HashMap<usize, String> = HashMap::new();
     {
+        // Paths go through stdin: there can be thousands of untracked files, far beyond the
+        // OS command-line limit.
         let add_paths: Vec<&str> = add_indices.iter().map(|&i| entries[i].path.as_str()).collect();
-        let mut args: Vec<&str> = vec!["hash-object", "--"];
-        args.extend(&add_paths);
-        if let Ok(out) = crate::git_command_in_repo(repo_path).args(&args).output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for (i, line) in text.lines().enumerate() {
-                    if i < add_indices.len() {
-                        let hash = line.trim().to_string();
-                        if !hash.is_empty() {
-                            work_hash_by_add_idx.insert(add_indices[i], hash);
-                        }
+        if let Ok(text) = crate::run_git_with_stdin(repo_path, &["hash-object", "--stdin-paths"], &add_paths.join("\n")) {
+            for (i, line) in text.lines().enumerate() {
+                if i < add_indices.len() {
+                    let hash = line.trim().to_string();
+                    if !hash.is_empty() {
+                        work_hash_by_add_idx.insert(add_indices[i], hash);
                     }
                 }
             }
@@ -284,23 +284,7 @@ pub(crate) async fn git_stage_paths(repo_path: String, paths: Vec<String>) -> Re
         }
 
         crate::with_repo_git_lock(&repo_path, || {
-            let mut args: Vec<&str> = Vec::new();
-            args.push("add");
-            args.push("-A");
-            args.push("--");
-            for p in cleaned.iter() {
-                args.push(p.as_str());
-            }
-
-            let out = crate::git_command_in_repo(&repo_path)
-                .args(&args)
-                .output()
-                .map_err(|e| format!("Failed to spawn git add: {e}"))?;
-
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return Err(format!("git add failed: {stderr}"));
-            }
+            crate::git_add_with_policy(&repo_path, &cleaned, crate::ProblemPathsAction::Force)?;
             Ok(String::from("ok"))
         })
     })
@@ -327,19 +311,7 @@ pub(crate) async fn git_unstage_paths(repo_path: String, paths: Vec<String>) -> 
         }
 
         crate::with_repo_git_lock(&repo_path, || {
-            let mut args: Vec<&str> = Vec::new();
-            args.push("reset");
-            args.push("-q");
-            args.push("HEAD");
-            args.push("--");
-            for p in cleaned.iter() {
-                args.push(p.as_str());
-            }
-
-            let out = crate::git_command_in_repo(&repo_path)
-                .args(&args)
-                .output()
-                .map_err(|e| format!("Failed to spawn git reset: {e}"))?;
+            let out = crate::run_git_pathspec(&repo_path, &["reset", "-q", "HEAD"], &cleaned, &[])?;
 
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
